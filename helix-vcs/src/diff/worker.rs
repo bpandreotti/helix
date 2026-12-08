@@ -36,7 +36,7 @@ impl DiffWorker {
     pub async fn run(mut self, diff_base: Rope, doc: Rope) {
         let mut interner = InternedRopeLines::new(diff_base, doc);
         if let Some(lines) = interner.interned_lines() {
-            self.perform_diff(lines);
+            Self::perform_diff(&mut self.diff_alloc, lines);
         }
         self.apply_hunks(interner.diff_base(), interner.doc());
         while let Some(event) = self.channel.recv().await {
@@ -50,7 +50,7 @@ impl DiffWorker {
                 }
 
                 if let Some(lines) = interner.interned_lines() {
-                    self.perform_diff(lines)
+                    Self::perform_diff(&mut self.diff_alloc, lines)
                 }
             };
 
@@ -79,14 +79,14 @@ impl DiffWorker {
         self.diff_finished_notify.notify_waiters();
     }
 
-    fn perform_diff(&mut self, input: &InternedInput<RopeSlice>) {
-        self.diff_alloc.compute_with(
+    pub(super) fn perform_diff(diff: &mut imara_diff::Diff, input: &InternedInput<RopeSlice>) {
+        diff.compute_with(
             ALGORITHM,
             &input.before,
             &input.after,
             input.interner.num_tokens(),
         );
-        self.diff_alloc.postprocess_with(
+        diff.postprocess_with(
             &input.before,
             &input.after,
             IndentHeuristic::new(|token| {

@@ -10,7 +10,7 @@ use helix_stdx::{
     path::{self, find_paths},
     rope::{self, RopeSliceExt},
 };
-use helix_vcs::{FileChange, Hunk};
+use helix_vcs::{FileChange, FileDiff, Hunk};
 pub use lsp::*;
 pub use syntax::*;
 use tui::{
@@ -415,6 +415,7 @@ impl MappableCommand {
         syntax_symbol_picker, "Open symbol picker from syntax information",
         lsp_or_syntax_symbol_picker, "Open symbol picker from LSP or syntax information",
         changed_file_picker, "Open changed file picker",
+        workspace_change_picker, "Open workspace changes picker",
         select_references_to_symbol_under_cursor, "Select symbol references",
         workspace_symbol_picker, "Open workspace symbol picker",
         syntax_workspace_symbol_picker, "Open workspace symbol picker from syntax information",
@@ -3578,6 +3579,217 @@ fn changed_file_picker(cx: &mut Context) {
             Err(err) => {
                 status::report_blocking(err);
                 true
+            }
+        });
+    cx.push_layer(Box::new(overlaid(picker)));
+}
+
+/// A changed file in the workspace, shared by the [WorkspaceChange]s of its hunks.
+struct ChangedFile {
+    /// Absolute path of the file.
+    path: PathBuf,
+    diff: FileDiff,
+}
+
+/// A single VCS change (hunk) in some file of the workspace.
+struct WorkspaceChange {
+    file: std::sync::Arc<ChangedFile>,
+    /// Index of the hunk in `file.diff.hunks`.
+    idx: usize,
+}
+
+impl WorkspaceChange {
+    /// Returns one change per hunk of `diff`.
+    fn for_file(path: PathBuf, diff: FileDiff) -> impl Iterator<Item = Self> {
+        let file = std::sync::Arc::new(ChangedFile { path, diff });
+        (0..file.diff.hunks.len()).map(move |idx| Self {
+            file: file.clone(),
+            idx,
+        })
+    }
+
+    fn hunk(&self) -> &Hunk {
+        &self.file.diff.hunks[self.idx]
+    }
+}
+
+/// Diffs the file at `path` on disk against its version in HEAD at `base_path` (or against an
+/// empty file if `base_path` is `None`). Returns `None` for files that can't be diffed.
+fn diff_from_vcs(
+    diff_providers: &helix_vcs::DiffProviderRegistry,
+    trust_full: bool,
+    path: &Path,
+    base_path: Option<&Path>,
+) -> anyhow::Result<Option<FileDiff>> {
+    if std::fs::metadata(path)?.len() > ui::picker::MAX_FILE_SIZE_FOR_PREVIEW {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path)?;
+    if crate::is_binary(&bytes[..bytes.len().min(1024)]) {
+        return Ok(None);
+    }
+    let (doc, encoding, ..) = helix_view::document::from_reader(&mut bytes.as_slice(), None)?;
+    // A file that is changed but missing from HEAD (e.g. newly staged) is entirely new.
+    let diff_base = base_path
+        .and_then(|base_path| diff_providers.get_diff_base(base_path, trust_full))
+        .and_then(|bytes| {
+            helix_view::document::from_reader(&mut bytes.as_slice(), Some(encoding)).ok()
+        })
+        .map(|(text, ..)| text)
+        .unwrap_or_default();
+    Ok(FileDiff::new(diff_base, doc))
+}
+
+fn workspace_change_picker(cx: &mut Context) {
+    struct WorkspaceChangeData {
+        cwd: PathBuf,
+        style_added: Style,
+        style_modified: Style,
+        style_removed: Style,
+    }
+
+    let cwd = helix_stdx::env::current_working_dir();
+    if !cwd.exists() {
+        cx.editor
+            .set_error("Current working directory does not exist");
+        return;
+    }
+    let workspace = helix_loader::find_workspace_in(&cwd).0;
+    let trust_full = cx
+        .editor
+        .workspace_trust
+        .query(
+            &helix_loader::find_workspace_in(&cwd).0,
+            helix_loader::workspace_trust::TrustQuery::Git,
+        )
+        .is_trusted();
+
+    // Documents open with a diff use it directly, so unsaved edits are included and the line
+    // numbers match the buffer (and the gutter).
+    let mut open_changes = Vec::new();
+    let mut diffed_paths = HashSet::new();
+    for doc in cx.editor.documents() {
+        let (Some(path), Some(diff_handle)) = (doc.path(), doc.diff_handle()) else {
+            continue;
+        };
+        if path.starts_with(&workspace) {
+            diffed_paths.insert(path.to_path_buf());
+            let diff = diff_handle.load().snapshot();
+            open_changes.extend(WorkspaceChange::for_file(path.to_path_buf(), diff));
+        }
+    }
+
+    let columns = [
+        PickerColumn::new(
+            "change",
+            |change: &WorkspaceChange, data: &WorkspaceChangeData| {
+                if change.hunk().is_pure_insertion() {
+                    Span::styled("+ added", data.style_added)
+                } else if change.hunk().is_pure_removal() {
+                    Span::styled("- removed", data.style_removed)
+                } else {
+                    Span::styled("~ modified", data.style_modified)
+                }
+                .into()
+            },
+        ),
+        PickerColumn::new(
+            "location",
+            |change: &WorkspaceChange, data: &WorkspaceChangeData| {
+                let path = &change.file.path;
+                let path = path.strip_prefix(&data.cwd).unwrap_or(path);
+                format!("{}:{}", path.display(), change.hunk().after.start + 1).into()
+            },
+        ),
+        PickerColumn::new("content", |change: &WorkspaceChange, _| {
+            // The first non-blank line of the change. Pure removals have no lines in the
+            // current text, so their removed text is shown instead.
+            let (diff, hunk) = (&change.file.diff, change.hunk());
+            let (text, lines) = if hunk.is_pure_removal() {
+                (&diff.diff_base, hunk.before.clone())
+            } else {
+                (&diff.doc, hunk.after.clone())
+            };
+            lines
+                .map(|line| text.line(line as usize).to_string())
+                .find(|line| !line.trim().is_empty())
+                .map_or_else(String::new, |line| line.trim().to_owned())
+                .into()
+        }),
+    ];
+
+    let picker = Picker::new(
+        columns,
+        1, // location
+        open_changes,
+        WorkspaceChangeData {
+            cwd: cwd.clone(),
+            style_added: cx.editor.theme.get("diff.plus"),
+            style_modified: cx.editor.theme.get("diff.delta"),
+            style_removed: cx.editor.theme.get("diff.minus"),
+        },
+        |cx, change: &WorkspaceChange, action| {
+            let (view, doc) = current!(cx.editor);
+            push_jump(view, doc);
+            let path = &change.file.path;
+            let doc_id = match cx.editor.open(path, action) {
+                Ok(id) => id,
+                Err(err) => {
+                    cx.editor
+                        .set_error(format!("Failed to open file '{}': {err}", path.display()));
+                    return;
+                }
+            };
+            let config = cx.editor.config();
+            let (view, doc) = (view_mut!(cx.editor), doc_mut!(cx.editor, &doc_id));
+            let range = hunk_range(change.hunk().clone(), doc.text().slice(..));
+            doc.set_selection(view.id, Selection::single(range.anchor, range.head));
+            if action.align_view(view, doc.id()) {
+                view.ensure_cursor_in_view_center(doc, config.scrolloff);
+            }
+        },
+    )
+    .with_preview(|_editor, change| {
+        let ChangedFile { path, diff } = &*change.file;
+        let lines = diff.unified_hunk_lines(change.idx);
+        let preview = ui::picker::PathOrId::Diff(path, diff);
+        Some((preview, Some((lines.start, lines.end - 1))))
+    });
+
+    // Everything else changed in the repository is diffed in the background.
+    let diff_providers = cx.editor.diff_providers.clone();
+    let injector = picker.injector();
+    cx.editor
+        .diff_providers
+        .clone()
+        .for_each_changed_file(cwd, trust_full, move |change| {
+            let change = match change {
+                Ok(change) => change,
+                Err(err) => {
+                    status::report_blocking(err);
+                    return true;
+                }
+            };
+            let (path, base_path) = match &change {
+                // There is nothing left in the working tree to jump to.
+                FileChange::Deleted { .. } => return true,
+                FileChange::Untracked { path } => (path, None),
+                FileChange::Modified { path } | FileChange::Conflict { path } => {
+                    (path, Some(path.as_path()))
+                }
+                FileChange::Renamed { from_path, to_path } => (to_path, Some(from_path.as_path())),
+            };
+            if diffed_paths.contains(path) {
+                return true;
+            }
+            match diff_from_vcs(&diff_providers, trust_full, path, base_path) {
+                Ok(Some(diff)) => WorkspaceChange::for_file(path.clone(), diff)
+                    .all(|change| injector.push(change).is_ok()),
+                Ok(None) => true,
+                Err(err) => {
+                    log::debug!("failed to compute changes for {}: {err:#}", path.display());
+                    true
+                }
             }
         });
     cx.push_layer(Box::new(overlaid(picker)));

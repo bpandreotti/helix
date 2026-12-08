@@ -1,7 +1,7 @@
 use std::iter::Peekable;
 use std::sync::Arc;
 
-use helix_core::Rope;
+use helix_core::{line_ending::line_without_line_ending, Rope};
 use helix_event::RenderLockGuard;
 use imara_diff::Algorithm;
 use parking_lot::{RwLock, RwLockReadGuard};
@@ -9,12 +9,94 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::diff::line_cache::InternedRopeLines;
 use crate::diff::worker::DiffWorker;
 
 pub use imara_diff::Hunk;
 
 mod line_cache;
 mod worker;
+
+/// An owned snapshot of a file's changes: its base and current texts and the hunks between them.
+#[derive(Debug, Clone)]
+pub struct FileDiff {
+    pub diff_base: Rope,
+    pub doc: Rope,
+    pub hunks: Vec<Hunk>,
+}
+
+/// How a line of [FileDiff::unified] relates to the diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineChange {
+    Unchanged,
+    /// Added to (or modified in) the current text.
+    Added,
+    /// Removed from the base text.
+    Removed,
+}
+
+impl FileDiff {
+    /// Synchronously diffs `diff_base` and `doc` with the same algorithm as [DiffHandle].
+    /// Returns `None` if either text is too large to diff.
+    pub fn new(diff_base: Rope, doc: Rope) -> Option<Self> {
+        let too_large =
+            |text: &Rope| text.len_lines() > MAX_DIFF_LINES || text.len_bytes() > MAX_DIFF_BYTES;
+        if too_large(&diff_base) || too_large(&doc) {
+            return None;
+        }
+        let lines = InternedRopeLines::new(diff_base.clone(), doc.clone());
+        let mut diff = imara_diff::Diff::default();
+        DiffWorker::perform_diff(&mut diff, lines.interned_lines()?);
+        let hunks = diff.hunks().collect();
+        Some(Self {
+            diff_base,
+            doc,
+            hunks,
+        })
+    }
+
+    /// Returns the current text with the removed lines of each hunk inserted before its added
+    /// lines, as in a unified diff with the whole file as context, along with what each line is.
+    pub fn unified(&self) -> (Rope, Vec<LineChange>) {
+        let mut text = String::with_capacity(self.doc.len_bytes());
+        let mut changes = Vec::with_capacity(self.doc.len_lines());
+        // Lines are joined with '\n' since the last line of a rope has no line ending.
+        let mut push = |rope: &Rope, line: u32, change: LineChange| {
+            if !changes.is_empty() {
+                text.push('\n');
+            }
+            text.extend(line_without_line_ending(&rope.slice(..), line as usize).chunks());
+            changes.push(change);
+        };
+
+        let mut doc_line = 0;
+        for hunk in &self.hunks {
+            for line in doc_line..hunk.after.start {
+                push(&self.doc, line, LineChange::Unchanged);
+            }
+            for line in hunk.before.clone() {
+                push(&self.diff_base, line, LineChange::Removed);
+            }
+            for line in hunk.after.clone() {
+                push(&self.doc, line, LineChange::Added);
+            }
+            doc_line = hunk.after.end;
+        }
+        for line in doc_line..self.doc.len_lines() as u32 {
+            push(&self.doc, line, LineChange::Unchanged);
+        }
+        (Rope::from(text), changes)
+    }
+
+    /// Returns the lines of [Self::unified] covered by the hunk at `idx` (its removed lines
+    /// followed by its added lines).
+    pub fn unified_hunk_lines(&self, idx: usize) -> std::ops::Range<usize> {
+        let removed_before: usize = self.hunks[..idx].iter().map(|hunk| hunk.before.len()).sum();
+        let hunk = &self.hunks[idx];
+        let start = hunk.after.start as usize + removed_before;
+        start..start + hunk.before.len() + hunk.after.len()
+    }
+}
 
 /// A rendering lock passed to the differ the prevents redraws from occurring
 struct RenderLock {
@@ -152,6 +234,15 @@ impl Diff<'_> {
 
     pub fn is_inverted(&self) -> bool {
         self.inverted
+    }
+
+    /// Returns an owned copy of this diff.
+    pub fn snapshot(&self) -> FileDiff {
+        FileDiff {
+            diff_base: self.diff_base().clone(),
+            doc: self.doc().clone(),
+            hunks: (0..self.len()).map(|idx| self.nth_hunk(idx)).collect(),
+        }
     }
 
     /// Returns the `Hunk` for the `n`th change in this file.

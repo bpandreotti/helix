@@ -46,11 +46,13 @@ use helix_core::{
 };
 use helix_view::{
     editor::Action,
-    graphics::{CursorKind, Margin, Modifier, Rect},
+    graphics::{Color, CursorKind, Margin, Modifier, Rect},
     theme::Style,
     view::ViewPosition,
-    Document, DocumentId, Editor,
+    Document, DocumentId, Editor, Theme,
 };
+
+use helix_vcs::{FileDiff, LineChange};
 
 use self::handlers::{DynamicQueryChange, DynamicQueryHandler, PreviewHighlightHandler};
 
@@ -63,10 +65,12 @@ const CELL_ASPECT: u16 = 2;
 /// Biggest file size to preview in bytes
 pub const MAX_FILE_SIZE_FOR_PREVIEW: u64 = 10 * 1024 * 1024;
 
-#[derive(PartialEq, Eq, Hash)]
 pub enum PathOrId<'a> {
     Id(DocumentId),
     Path(&'a Path),
+    /// Changes to the file at the path, previewed as the file's [unified](FileDiff::unified)
+    /// diff. The preview's line range refers to the lines of that text.
+    Diff(&'a Path, &'a FileDiff),
 }
 
 impl<'a> From<&'a Path> for PathOrId<'a> {
@@ -88,10 +92,32 @@ pub type FileLocation<'a> = (PathOrId<'a>, Option<(usize, usize)>);
 
 pub enum CachedPreview {
     Document(Box<Document>),
+    /// The unified text of a [PathOrId::Diff] and how each of its lines changed.
+    Diff(Box<Document>, Vec<LineChange>),
     Directory(Vec<(String, bool)>),
     Binary,
     LargeFile,
     NotFound,
+}
+
+/// The background of a changed line in a [PathOrId::Diff] preview, given its `diff.plus` or
+/// `diff.minus` scope. Themes usually only give those a foreground color, in which case the editor
+/// background is tinted with it by `alpha` (when both colors are known exactly).
+fn diff_line_style(theme: &Theme, scope: &str, alpha: f32) -> Style {
+    let Style { fg, bg, .. } = theme.get(scope);
+    let tinted = match (fg, theme.get("ui.background").bg) {
+        (Some(Color::Rgb(r, g, b)), Some(Color::Rgb(bg_r, bg_g, bg_b))) => {
+            let mix = |fg: u8, bg: u8| {
+                (f32::from(bg) + (f32::from(fg) - f32::from(bg)) * alpha).round() as u8
+            };
+            Some(Color::Rgb(mix(r, bg_r), mix(g, bg_g), mix(b, bg_b)))
+        }
+        _ => fg,
+    };
+    Style {
+        bg: bg.or(tinted),
+        ..Style::default()
+    }
 }
 
 // We don't store this enum in the cache so as to avoid lifetime constraints
@@ -105,7 +131,9 @@ impl Preview<'_, '_> {
     fn document(&self) -> Option<&Document> {
         match self {
             Preview::EditorDocument(doc) => Some(doc),
-            Preview::Cached(CachedPreview::Document(doc)) => Some(doc),
+            Preview::Cached(CachedPreview::Document(doc) | CachedPreview::Diff(doc, _)) => {
+                Some(doc)
+            }
             _ => None,
         }
     }
@@ -122,7 +150,7 @@ impl Preview<'_, '_> {
         match *self {
             Self::EditorDocument(_) => "<Invalid file location>",
             Self::Cached(preview) => match preview {
-                CachedPreview::Document(_) => "<Invalid file location>",
+                CachedPreview::Document(_) | CachedPreview::Diff(..) => "<Invalid file location>",
                 CachedPreview::Directory(_) => "<Invalid directory location>",
                 CachedPreview::Binary => "<Binary file>",
                 CachedPreview::LargeFile => "<File too large to preview>",
@@ -680,6 +708,33 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
                 let doc = editor.documents.get(&id).unwrap();
                 Some((Preview::EditorDocument(doc), range))
             }
+            PathOrId::Diff(path, diff) => {
+                // Unlike for `PathOrId::Path`, an open document can't be used since it doesn't
+                // contain the removed lines.
+                let path: Arc<Path> = path.into();
+                if !self.preview_cache.contains_key(&path) {
+                    let (text, changes) = diff.unified();
+                    let mut doc = Document::from(
+                        text,
+                        None,
+                        editor.config.clone(),
+                        editor.syn_loader.clone(),
+                    );
+                    let loader = editor.syn_loader.load();
+                    doc.language = loader
+                        .language_for_filename(&path)
+                        .or_else(|| loader.language_for_shebang(doc.text().slice(..)))
+                        .map(|language| loader.language(language).config().clone());
+                    let preview = CachedPreview::Diff(Box::new(doc), changes);
+                    self.preview_cache.insert(path.clone(), preview);
+                }
+                let preview = &self.preview_cache[&path];
+                if matches!(preview, CachedPreview::Diff(doc, _) if doc.syntax().is_none()) {
+                    // Asynchronously highlight the document
+                    helix_event::send_blocking(&self.preview_highlight_handler, path);
+                }
+                Some((Preview::Cached(preview), range))
+            }
         }
     }
 
@@ -990,7 +1045,28 @@ impl<T: 'static + Send + Sync, D: 'static + Send + Sync> Picker<T, D> {
 
             let mut decorations = DecorationManager::default();
 
-            if let Some((start, end)) = range {
+            if let Preview::Cached(CachedPreview::Diff(_, changes)) = &preview {
+                let theme = &cx.editor.theme;
+                let draw_diff = move |renderer: &mut TextRenderer, pos: LinePos| {
+                    let scope = match changes.get(pos.doc_line) {
+                        Some(LineChange::Added) => "diff.plus",
+                        Some(LineChange::Removed) => "diff.minus",
+                        _ => return,
+                    };
+                    // Emphasize the lines of the selected change.
+                    let selected =
+                        range.is_some_and(|(start, end)| (start..=end).contains(&pos.doc_line));
+                    let style = diff_line_style(theme, scope, if selected { 0.3 } else { 0.15 });
+                    let area = Rect::new(
+                        renderer.viewport.x,
+                        pos.visual_line,
+                        renderer.viewport.width,
+                        1,
+                    );
+                    renderer.set_style(area, style)
+                };
+                decorations.add_decoration(draw_diff);
+            } else if let Some((start, end)) = range {
                 let style = cx
                     .editor
                     .theme
