@@ -64,12 +64,20 @@ let
           "0";
     in
     # see https://github.com/NixOS/nixpkgs/blob/79a616fd724cfc5c3ea28d5ca6d1355d196b07e9/pkgs/by-name/tr/tree-sitter/grammars/build-grammar.nix
-    tree-sitter.passthru.buildGrammar {
+    (tree-sitter.passthru.buildGrammar {
       language = grammar.name;
       version = "${srcVersion}+${source.shortRev}";
       src = source;
       location = grammar.source.subpath or null;
-    };
+    }).overrideAttrs
+      (old: {
+        env = (old.env or {}) // {
+          NIX_CFLAGS_COMPILE = toString [
+            (old.env.NIX_CFLAGS_COMPILE or "")
+            "-fno-strict-aliasing"
+          ];
+        };
+      });
   grammarsToBuild = builtins.filter includeGrammarIf gitGrammars;
   builtGrammars = builtins.map (grammar: {
     inherit (grammar) name;
